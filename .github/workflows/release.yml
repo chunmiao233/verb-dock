@@ -1,0 +1,527 @@
+name: release
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+    tags:
+      - 'v*'
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build-and-test:
+    name: build-${{ matrix.target }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            archive_suffix: tar.gz
+            binary_name: verb-dock
+          - runner: macos-14
+            target: aarch64-apple-darwin
+            archive_suffix: tar.gz
+            binary_name: verb-dock
+          - runner: windows-latest
+            target: x86_64-pc-windows-msvc
+            archive_suffix: zip
+            binary_name: verb-dock.exe
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install Rust, rustfmt, and Clippy
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Prefetch locked dependencies
+        run: cargo fetch --locked
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run Clippy
+        run: cargo clippy --offline --locked --all-targets -- -D warnings
+
+      - name: Audit locked normal dependency tree
+        run: |
+          set -euo pipefail
+          mkdir -p records
+          cargo tree --locked --offline -e normal | tee records/cargo-tree.txt
+          python - <<'PY'
+          import re
+          from pathlib import Path
+
+          text = Path("records/cargo-tree.txt").read_text(encoding="utf-8", errors="replace")
+
+          def present(name):
+              return re.search(rf"(?m)(^|\s){re.escape(name)} v\d", text) is not None
+
+          for name in ("rustls", "ring", "webpki-roots"):
+              assert present(name), f"missing dependency: {name}"
+
+          for name in (
+              "native-tls",
+              "openssl",
+              "openssl-sys",
+              "aws-lc-rs",
+              "aws-lc-sys",
+          ):
+              pattern = rf"(?m)(^|\s){re.escape(name)} v\d"
+              assert re.search(pattern, text) is None, f"forbidden dependency: {name}"
+          PY
+
+      - name: Run cargo tests
+        run: |
+          set -euo pipefail
+          mkdir -p records
+          cargo test --offline --locked 2>&1 | tee records/test-output.txt
+
+      - name: Build release binary
+        run: cargo build --release --offline --locked
+
+      - name: Run full acceptance suite
+        run: |
+          set -euo pipefail
+          python tests/accept.py --bin target/release/verb-dock 2>&1 | tee records/accept-output.txt
+
+      - name: Record host, binary size, and source line count
+        run: |
+          set -euo pipefail
+          rustc -vV | tee records/rustc-vV.txt
+          host="$(rustc -vV | tr -d '\r' | awk '/^host:/ {print $2}')"
+          test "$host" = "${{ matrix.target }}"
+          printf '%s\n' "$host" > records/host.txt
+          python -c "from pathlib import Path; n=sum(len(p.read_bytes().splitlines()) for p in Path('src').rglob('*') if p.is_file()); print(n); assert 0 < n <= 7200" | tee records/src-lines.txt
+          python -c "from pathlib import Path; import os; n=Path('target/release/verb-dock'+('.exe' if os.name=='nt' else '')).stat().st_size; print(n); assert 0 < n <= 12582912" | tee records/binary-bytes.txt
+          printf 'target=%s\nhost=%s\nbinary_bytes=%s\nsrc_lines=%s\n' \
+            "${{ matrix.target }}" "$host" \
+            "$(cat records/binary-bytes.txt)" \
+            "$(cat records/src-lines.txt)" > records/summary.txt
+
+      - name: Verify manifest and lockfile were not modified
+        run: git diff --exit-code -- Cargo.toml Cargo.lock
+
+      - name: Capture direct binary baseline
+        run: |
+          set -euo pipefail
+          rm -rf baseline
+          mkdir -p baseline
+          set +e
+          "target/release/${{ matrix.binary_name }}" --version > baseline/version.out 2> baseline/version.err
+          rc=$?
+          set -e
+          printf '%s\n' "$rc" > baseline/version.rc
+          test "$rc" -eq 0
+          set +e
+          python tests/accept.py --case R14 --bin target/release/verb-dock > baseline/r14.out 2> baseline/r14.err
+          rc=$?
+          set -e
+          printf '%s\n' "$rc" > baseline/r14.rc
+          test "$rc" -eq 0
+
+      - name: Create release archive
+        env:
+          TARGET: ${{ matrix.target }}
+          ARCHIVE_SUFFIX: ${{ matrix.archive_suffix }}
+          BINARY_NAME: ${{ matrix.binary_name }}
+        run: |
+          set -euo pipefail
+          rm -rf dist
+          mkdir -p dist
+          python - <<'PY'
+          import os
+          import tarfile
+          import zipfile
+          from pathlib import Path
+
+          target = os.environ["TARGET"]
+          suffix = os.environ["ARCHIVE_SUFFIX"]
+          binary = os.environ["BINARY_NAME"]
+          src = Path("target/release") / binary
+          assert src.is_file(), f"missing {src}"
+          archive = Path("dist") / f"verb-dock-0.1.0-{target}.{suffix}"
+
+          if suffix == "tar.gz":
+              with src.open("rb") as payload, tarfile.open(
+                  archive, "w:gz", format=tarfile.PAX_FORMAT
+              ) as tf:
+                  info = tf.gettarinfo(str(src), arcname=binary)
+                  info.mode = 0o755
+                  info.uid = 0
+                  info.gid = 0
+                  info.uname = ""
+                  info.gname = ""
+                  tf.addfile(info, payload)
+          elif suffix == "zip":
+              with zipfile.ZipFile(
+                  archive, "w", compression=zipfile.ZIP_DEFLATED
+              ) as zf:
+                  zf.write(src, arcname=binary)
+          else:
+              raise AssertionError(f"unsupported archive suffix: {suffix}")
+
+          assert archive.is_file() and archive.stat().st_size > 0
+          print(f"{archive} {archive.stat().st_size}")
+          PY
+
+      - name: Upload release archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: archive-${{ matrix.target }}
+          path: dist/verb-dock-0.1.0-${{ matrix.target }}.${{ matrix.archive_suffix }}
+          if-no-files-found: error
+
+      - name: Upload direct baseline
+        uses: actions/upload-artifact@v4
+        with:
+          name: baseline-${{ matrix.target }}
+          path: baseline/*
+          if-no-files-found: error
+
+      - name: Upload platform records
+        uses: actions/upload-artifact@v4
+        with:
+          name: records-${{ matrix.target }}
+          path: records/*
+          if-no-files-found: error
+
+  prepare-release:
+    name: prepare-release-manifest
+    needs: build-and-test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: archive-*
+          path: dist
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS with Python hashlib.sha256
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import hashlib
+          from pathlib import Path
+
+          root = Path("dist")
+          expected = [
+              "verb-dock-0.1.0-x86_64-unknown-linux-gnu.tar.gz",
+              "verb-dock-0.1.0-aarch64-apple-darwin.tar.gz",
+              "verb-dock-0.1.0-x86_64-pc-windows-msvc.zip",
+          ]
+          actual = sorted(p.name for p in root.iterdir() if p.is_file())
+          assert actual == sorted(expected), actual
+
+          lines = []
+          for name in expected:
+              path = root / name
+              digest = hashlib.sha256()
+              with path.open("rb") as f:
+                  for chunk in iter(lambda: f.read(1024 * 1024), b""):
+                      digest.update(chunk)
+              lines.append(f"{digest.hexdigest()}  {name}\n")
+
+          (root / "SHA256SUMS").write_bytes("".join(lines).encode("ascii"))
+          PY
+          test -s dist/SHA256SUMS
+
+      - name: Upload SHA256SUMS
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-manifest
+          path: dist/SHA256SUMS
+          if-no-files-found: error
+
+  verify-package:
+    name: verify-${{ matrix.target }}
+    needs: prepare-release
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            archive_suffix: tar.gz
+            binary_name: verb-dock
+          - runner: macos-14
+            target: aarch64-apple-darwin
+            archive_suffix: tar.gz
+            binary_name: verb-dock
+          - runner: windows-latest
+            target: x86_64-pc-windows-msvc
+            archive_suffix: zip
+            binary_name: verb-dock.exe
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: archive-*
+          path: dist
+          merge-multiple: true
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-manifest
+          path: dist
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: baseline-${{ matrix.target }}
+          path: baseline
+
+      - name: Recompute all archive hashes with Python hashlib.sha256
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import hashlib
+          from pathlib import Path
+
+          root = Path("dist")
+          expected = [
+              "verb-dock-0.1.0-x86_64-unknown-linux-gnu.tar.gz",
+              "verb-dock-0.1.0-aarch64-apple-darwin.tar.gz",
+              "verb-dock-0.1.0-x86_64-pc-windows-msvc.zip",
+          ]
+          raw_manifest = (root / "SHA256SUMS").read_bytes()
+          assert raw_manifest, "empty SHA256SUMS"
+          lines = raw_manifest.splitlines()
+          assert len(lines) == len(expected), lines
+
+          recorded = {}
+          for raw in lines:
+              parts = raw.decode("ascii").split("  ")
+              assert len(parts) == 2, raw
+              digest, name = parts
+              assert len(digest) == 64, digest
+              assert all(c in "0123456789abcdef" for c in digest), digest
+              assert name not in recorded, name
+              recorded[name] = digest
+
+          assert set(recorded) == set(expected), recorded
+          for name in expected:
+              path = root / name
+              assert path.is_file(), path
+              digest = hashlib.sha256()
+              with path.open("rb") as f:
+                  for chunk in iter(lambda: f.read(1024 * 1024), b""):
+                      digest.update(chunk)
+              actual = digest.hexdigest()
+              assert actual == recorded[name], f"{name}: {actual} != {recorded[name]}"
+          PY
+
+      - name: Extract this platform archive into an empty directory
+        env:
+          TARGET: ${{ matrix.target }}
+          ARCHIVE_SUFFIX: ${{ matrix.archive_suffix }}
+          BINARY_NAME: ${{ matrix.binary_name }}
+        run: |
+          set -euo pipefail
+          rm -rf extracted
+          python - <<'PY'
+          import os
+          import tarfile
+          import zipfile
+          from pathlib import Path
+
+          target = os.environ["TARGET"]
+          suffix = os.environ["ARCHIVE_SUFFIX"]
+          binary = os.environ["BINARY_NAME"]
+          out = Path("extracted")
+          assert not out.exists(), out
+          out.mkdir()
+          assert list(out.iterdir()) == []
+
+          archive = Path("dist") / f"verb-dock-0.1.0-{target}.{suffix}"
+
+          if suffix == "tar.gz":
+              with tarfile.open(archive, "r:gz") as tf:
+                  members = tf.getmembers()
+                  assert len(members) == 1, [m.name for m in members]
+                  member = members[0]
+                  assert member.name == binary, member.name
+                  assert member.isfile(), member.type
+                  assert member.size > 0, member.size
+                  assert member.mode & 0o111, oct(member.mode)
+                  mode = member.mode & 0o777
+                  tf.extractall(out, members=members)
+              os.chmod(out / binary, mode)
+          elif suffix == "zip":
+              with zipfile.ZipFile(archive, "r") as zf:
+                  names = zf.namelist()
+                  assert names == [binary], names
+                  info = zf.getinfo(binary)
+                  assert not info.is_dir() and info.file_size > 0
+                  zf.extractall(out)
+          else:
+              raise AssertionError(f"unsupported archive suffix: {suffix}")
+
+          assert sorted(p.name for p in out.iterdir()) == [binary], list(out.iterdir())
+          assert (out / binary).is_file()
+          PY
+
+      - name: Run extracted verb-dock and R14, then compare bytes
+        env:
+          BINARY_NAME: ${{ matrix.binary_name }}
+        run: |
+          set -euo pipefail
+          rm -rf verify-output
+          mkdir -p verify-output
+
+          set +e
+          (cd extracted && "./${BINARY_NAME}" --version) > verify-output/version.out 2> verify-output/version.err
+          rc=$?
+          set -e
+          printf '%s\n' "$rc" > verify-output/version.rc
+          test "$rc" -eq 0
+
+          set +e
+          python tests/accept.py --case R14 --bin extracted/verb-dock > verify-output/r14.out 2> verify-output/r14.err
+          rc=$?
+          set -e
+          printf '%s\n' "$rc" > verify-output/r14.rc
+          test "$rc" -eq 0
+
+          python - <<'PY'
+          from pathlib import Path
+
+          names = (
+              "version.out",
+              "version.err",
+              "version.rc",
+              "r14.out",
+              "r14.err",
+              "r14.rc",
+          )
+          for name in names:
+              direct = (Path("baseline") / name).read_bytes()
+              packaged = (Path("verify-output") / name).read_bytes()
+              assert direct == packaged, f"byte mismatch in {name}"
+          PY
+
+      - name: Upload package verification records
+        uses: actions/upload-artifact@v4
+        with:
+          name: verify-${{ matrix.target }}
+          path: verify-output/*
+          if-no-files-found: error
+
+  publish-release:
+    name: publish-v0.1.0
+    needs: verify-package
+    if: success() && github.event_name == 'push' && github.ref == 'refs/tags/v0.1.0'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: archive-*
+          path: dist
+          merge-multiple: true
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-manifest
+          path: dist
+
+      - name: Validate tag, package version, and all archive hashes
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import hashlib
+          import os
+          import tomllib
+          from pathlib import Path
+
+          assert os.environ.get("GITHUB_REF") == "refs/tags/v0.1.0"
+          assert os.environ.get("GITHUB_REF_NAME") == "v0.1.0"
+
+          package = tomllib.loads(Path("Cargo.toml").read_text(encoding="utf-8"))["package"]
+          assert package["name"] == "verb-dock"
+          assert package["version"] == "0.1.0"
+
+          root = Path("dist")
+          expected = [
+              "verb-dock-0.1.0-x86_64-unknown-linux-gnu.tar.gz",
+              "verb-dock-0.1.0-aarch64-apple-darwin.tar.gz",
+              "verb-dock-0.1.0-x86_64-pc-windows-msvc.zip",
+          ]
+          actual = sorted(
+              p.name
+              for p in root.iterdir()
+              if p.is_file() and p.name != "SHA256SUMS"
+          )
+          assert actual == sorted(expected), actual
+
+          raw_manifest = (root / "SHA256SUMS").read_bytes()
+          assert raw_manifest, "empty SHA256SUMS"
+          lines = raw_manifest.splitlines()
+          assert len(lines) == len(expected), lines
+
+          recorded = {}
+          for raw in lines:
+              parts = raw.decode("ascii").split("  ")
+              assert len(parts) == 2, raw
+              digest, name = parts
+              assert len(digest) == 64, digest
+              assert all(c in "0123456789abcdef" for c in digest), digest
+              assert name not in recorded, name
+              recorded[name] = digest
+
+          assert set(recorded) == set(expected), recorded
+          for name in expected:
+              path = root / name
+              assert path.is_file(), path
+              digest = hashlib.sha256()
+              with path.open("rb") as f:
+                  for chunk in iter(lambda: f.read(1024 * 1024), b""):
+                      digest.update(chunk)
+              actual_digest = digest.hexdigest()
+              assert actual_digest == recorded[name], (
+                  f"{name}: {actual_digest} != {recorded[name]}"
+              )
+          PY
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh release create "$GITHUB_REF_NAME" \
+            dist/verb-dock-0.1.0-x86_64-unknown-linux-gnu.tar.gz \
+            dist/verb-dock-0.1.0-aarch64-apple-darwin.tar.gz \
+            dist/verb-dock-0.1.0-x86_64-pc-windows-msvc.zip \
+            dist/SHA256SUMS \
+            --verify-tag \
+            --title "verb-dock 0.1.0" \
+            --notes "verb-dock 0.1.0"
