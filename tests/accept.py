@@ -306,10 +306,11 @@ def unlistened_port():
     sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     sock.bind(("127.0.0.1", 0))
     port = sock.getsockname()[1]
-    try:
-        yield port
-    finally:
-        sock.close()
+    # Close before yielding: holding a bound-but-not-listening socket makes
+    # macOS drop SYNs (connect hangs to timeout) instead of refusing them.
+    # A fully closed port refuses immediately on every platform.
+    sock.close()
+    yield port
 
 
 def brief(value) -> str:
