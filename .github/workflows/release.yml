@@ -26,7 +26,7 @@ jobs:
             target: x86_64-unknown-linux-gnu
             archive_suffix: tar.gz
             binary_name: verb-dock
-          - runner: macos-14
+          - runner: macos-15
             target: aarch64-apple-darwin
             archive_suffix: tar.gz
             binary_name: verb-dock
@@ -261,7 +261,7 @@ jobs:
             target: x86_64-unknown-linux-gnu
             archive_suffix: tar.gz
             binary_name: verb-dock
-          - runner: macos-14
+          - runner: macos-15
             target: aarch64-apple-darwin
             archive_suffix: tar.gz
             binary_name: verb-dock
